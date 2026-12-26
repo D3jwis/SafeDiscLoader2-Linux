@@ -150,6 +150,8 @@ int main(int argc, char *argv[])
 	InjectVersionDLL(pi.dwProcessId);
 	
 	ResumeThread(pi.hThread);
+
+	return 0;
 }
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE /*hPrevInst*/, LPSTR cmd_line, int showmode)

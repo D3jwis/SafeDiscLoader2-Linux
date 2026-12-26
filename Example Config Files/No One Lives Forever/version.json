@@ -1,0 +1,10 @@
+{
+	"exeFile": "NOLF.exe",
+	"CDROMDriveLetter": "N",
+	"CDROMVolumeName": "NOLF",
+	"HookOpenFile": true,
+	"fileMappings": [
+		{ "source": "N:\\DATA\\NOLF.REZ", "target": ".\\NOLF.REZ" },
+		{ "source": "N:\\DATA\\NOLF2.REZ", "target": ".\\NOLF2.REZ" }
+	]
+}

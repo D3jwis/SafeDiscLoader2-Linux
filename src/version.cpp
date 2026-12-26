@@ -103,6 +103,9 @@ GetVolumeInformationA_typedef GetVolumeInformationA_Orig;
 typedef HANDLE (WINAPI* FindFirstFileA_typedef)(LPCSTR lpFileName, LPWIN32_FIND_DATAA lpFindFileData);
 FindFirstFileA_typedef FindFirstFileA_Orig;
 
+typedef HFILE(WINAPI* OpenFile_typedef)(LPCSTR lpFileName, LPOFSTRUCT lpReOpenBuff, UINT uStyle);
+OpenFile_typedef OpenFile_Orig;
+
 typedef LRESULT(WINAPI* SendMessageA_typedef)(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);
 SendMessageA_typedef SendMessageA_Orig;
 
@@ -483,6 +486,35 @@ AuthServState LoadedAuthServ = AuthServState_NotYetLoaded;
 HINSTANCE hInstanceAuthServ = NULL;
 HINSTANCE hInstanceSecServ = NULL;		// df394b.tmp
 
+// Set with HookEverySecServ in the config. For games where a DLL is protected as well as the .exe (i.e. Vampire: The Masquerade - Bloodlines),
+// each of them loads its own SecServ. Based on https://github.com/nckstwrt/SafeDiscLoader2/pull/9
+bool hookEverySecServ = false;
+
+// Tell the user why the game is not going to start, instead of leaving them with nothing or a request for the disc
+void WarnIfUnsupported()
+{
+	static const struct { DWORD SubVersion, Revision; } supported[] = {
+		{ 5, 30 }, { 10, 30 }, { 30, 33 }, { 40, 10 }, { 50, 20 }, { 51, 20 }, { 51, 21 }, { 60, 52 }, { 70, 30 }, { 72, 0 } };
+	static bool warned = false;
+
+	if (SafeDiscVersion != 2 || SafeDiscSubVersion >= 80 || warned)
+		return;
+	for (const auto& version : supported)
+	{
+		if (version.SubVersion == SafeDiscSubVersion && version.Revision == SafeDiscRevision)
+			return;
+	}
+
+	warned = true;
+	logc(FOREGROUND_RED, "SafeDisc %d.%02d.%02d is not supported\n", SafeDiscVersion, SafeDiscSubVersion, SafeDiscRevision);
+	if (!config.GetBool("hideWarnings"))
+	{
+		NString message = NString::Format("This game uses SafeDisc %d.%02d.%02d, which SafeDiscLoader2 does not support yet.\n\n"
+			"It will most likely still need its original disc.", SafeDiscVersion, SafeDiscSubVersion, SafeDiscRevision);
+		MessageBoxA(NULL, message, "SafeDiscLoader2", MB_ICONWARNING | MB_OK | MB_SETFOREGROUND);
+	}
+}
+
 BOOL WINAPI FreeLibrary_Hook(HINSTANCE hModule)
 {
 	if (hInstanceAuthServ == hModule)
@@ -503,7 +535,15 @@ BOOL WINAPI FreeLibrary_Hook(HINSTANCE hModule)
 	{
 		logc(FOREGROUND_RED, "FreeLibrary_Hook: Unloading SecServ.dll (~df394b.tmp)\n");
 	}
-	return FreeLibrary_Orig(hModule);
+	BOOL ret = FreeLibrary_Orig(hModule);
+	if (hookEverySecServ && ret && hModule != NULL && hModule == hInstanceSecServ)
+	{
+		// Only forget about it once it is really gone, it can have been loaded more than once
+		HMODULE loaded = NULL;
+		if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)hModule, &loaded) || loaded != hModule)
+			hInstanceSecServ = NULL;
+	}
+	return ret;
 }
 
 DWORD DecryptFunc = 0;
@@ -514,31 +554,42 @@ DWORD FirstCopy = 0, SecondCopy = 0, ThirdCopy = 0;
 int amountToCopy = 0;
 BYTE* ThirdKey = new BYTE[1024];
 
-void __declspec(naked) WINAPI HookCDCheck()
+void HookCDCheck();
+
+// Kept out of HookCDCheck as only MSVC allows C++ code inside a naked function
+void HookCDCheckCopyKey()
+{
+	log("HookCDCheck Called! %08X\n", (DWORD)HookCDCheck);
+	memcpy((void*)FirstCopy, ThirdKey, amountToCopy);
+}
+
+void __declspec(naked) HookCDCheck()
 {
 	__asm
 	{
-		pushad
-	}
-	log("HookCDCheck Called! %08X\n", (DWORD)HookCDCheck);
-	memcpy((void*)FirstCopy, ThirdKey, amountToCopy);
-	__asm
-	{
+		pushad;
+		call HookCDCheckCopyKey;
 		popad;
 		mov eax, 0x01020050;	// Should always be this value? 
 		ret;
 	}
 }
 
-void WINAPI Grabber()
+void LogGrabber()
+{
+	logc(FOREGROUND_GREEN, "Grabber: StealCRCTablePtr = %08X\n", StealCRCTablePtr);
+}
+
+// Naked so that no compiler can add a frame pointer: savedFuncCall has to see the same stack whatever this is built with
+void __declspec(naked) Grabber()
 {
 	__asm 
 	{
 		mov [StealCRCTablePtr], ecx;
 		call [savedFuncCall];
+		call LogGrabber;
+		ret;
 	}
-
-	logc(FOREGROUND_GREEN, "Grabber: StealCRCTablePtr = %08X\n", StealCRCTablePtr);
 }
 
 void WINAPI CallDecrypt(DWORD tableNo)
@@ -556,9 +607,24 @@ HMODULE WINAPI LoadLibraryA_Hook(LPCSTR lpLibFileName)
 	static DWORD TableClass = 0;
 
 	HMODULE ret = LoadLibraryA_Orig(lpLibFileName);
+	if (lpLibFileName == NULL)
+		return ret;
 	
 	if (strstr(lpLibFileName, "~"))
-		log("LoadLibraryA_Hook: %s %08X\n", lpLibFileName == NULL ? "NULL" : lpLibFileName, ret);
+		log("LoadLibraryA_Hook: %s %08X\n", lpLibFileName, ret);
+	if (ret == NULL)
+		return ret;
+
+	if (hookEverySecServ && bLoadeddf394b && strstr(lpLibFileName, "df394b.tmp") != NULL && ret != hInstanceSecServ)
+	{
+		// Everything found so far belongs to the previous SecServ and has to be found again in this one
+		TableClass = 0;
+		savedFuncCall = 0;
+		StealCRCTablePtr = 0;
+		LoadedAuthServ = AuthServState_NotYetLoaded;
+		hInstanceAuthServ = NULL;
+		bLoadeddf394b = FALSE;
+	}
 
 	if (strstr(lpLibFileName, "df394b.tmp") != NULL && bLoadeddf394b == FALSE)	// SecServ.dll
 	{
@@ -873,7 +939,7 @@ BOOL WINAPI GetVolumeInformationA_Hook(LPCSTR lpRootPathName, LPSTR lpVolumeName
 	BOOL ret = GetVolumeInformationA_Orig(lpRootPathName, lpVolumeNameBuffer, nVolumeNameSize, lpVolumeSerialNumber, lpMaximumComponentLength, lpFileSystemFlags, lpFileSystemNameBuffer, nFileSystemNameSize);
 	NString CDROMDriveLetter = config.GetValue("CDROMDriveLetter");
 	const char *CDROMVolumeName = config.GetValue("CDROMVolumeName");
-	if (CDROMVolumeName && CDROMDriveLetter.GetLength() > 0 && lpVolumeNameBuffer && strlen(CDROMVolumeName) < nVolumeNameSize && lpRootPathName[0] == CDROMDriveLetter[0])
+	if (CDROMVolumeName && CDROMDriveLetter.GetLength() > 0 && lpVolumeNameBuffer && strlen(CDROMVolumeName) < nVolumeNameSize && lpRootPathName && toupper(lpRootPathName[0]) == toupper(CDROMDriveLetter[0]))
 	{
 		strcpy(lpVolumeNameBuffer, CDROMVolumeName);
 		logc(FOREGROUND_BLUE, "GetVolumeInformationA_Hook: Replacing VolumeName with: %s\n", lpVolumeNameBuffer);
@@ -898,6 +964,24 @@ HANDLE WINAPI FindFirstFileA_Hook(LPCSTR lpFileName, LPWIN32_FIND_DATAA lpFindFi
 		lpFileName = strFileName.c_str();
 	}
 	return FindFirstFileA_Orig(lpFileName, lpFindFileData);
+}
+
+// Some old games (i.e. No One Lives Forever) look for files on the CD using OpenFile. Only hooked when HookOpenFile is set in the config
+HFILE WINAPI OpenFile_Hook(LPCSTR lpFileName, LPOFSTRUCT lpReOpenBuff, UINT uStyle)
+{
+	std::string strFileName;
+	if (lpFileName)
+	{
+		strFileName = config.GetFileMapping(lpFileName);
+		lpFileName = strFileName.c_str();
+	}
+
+	HFILE ret = OpenFile_Orig(lpFileName, lpReOpenBuff, uStyle);
+
+	if (logCreateFile)
+		log("OpenFile_Hook - lpFileName: %s uStyle: %08X ret: %08X\n", lpFileName == NULL ? "!NULL!" : lpFileName, uStyle, ret);
+
+	return ret;
 }
 
 static const DWORD kMsgTimeoutMs = 1000;
@@ -996,9 +1080,63 @@ HMODULE WINAPI LoadLibraryA_26_Hook(LPCSTR lpLibFileName);
 HMODULE WINAPI LoadLibraryA_27and28_Hook(LPCSTR lpLibFileName);
 void HookOEP(HINSTANCE hModule);
 
+// Without this a typo in version.json just looks like the loader does not work
+void WarnIfConfigInvalid()
+{
+	const char* szMarker = "SAFEDISCLOADER2_CONFIG_WARNED";		// Also seen by the programs that the game starts, once is enough
+	if (!config.IsInvalid() || GetEnvironmentVariableA(szMarker, NULL, 0) != 0)
+		return;
+
+	SetEnvironmentVariableA(szMarker, "1");
+	MessageBoxA(NULL, "version.json could not be read, so its settings are not used.\n\n"
+		"Check it for a missing comma, quote or bracket, for comments, and for a single \\ in a path (it has to be \\\\).",
+		"SafeDiscLoader2", MB_ICONWARNING | MB_OK | MB_SETFOREGROUND);
+}
+
+// SafeDisc 2.x only loads version.dll itself after it has already looked for its driver, which is too late for us. So start the game
+// again, this time with us injected from the start (same as VersionInjector does), and let that one take over from this process
+void RelaunchIfTooLate()
+{
+	const char* szMarker = "SAFEDISCLOADER2_RELAUNCHED";
+	bool alreadyRelaunched = GetEnvironmentVariableA(szMarker, NULL, 0) != 0;
+	SetEnvironmentVariableA(szMarker, NULL);	// Not meant for any programs that the game starts
+
+	if (SafeDiscVersion != 2 || alreadyRelaunched || GetModuleHandleA("~df394b.tmp") == NULL)
+		return;
+
+	STARTUPINFOA si = { 0 };
+	PROCESS_INFORMATION pi = { 0 };
+	GetStartupInfoA(&si);
+	NString csCommandLine = GetCommandLineA();
+	log("Loaded too late, starting the game again: %s\n", (LPCSTR)csCommandLine);
+
+	SetEnvironmentVariableA(szMarker, "1");		// Never do this twice
+	BOOL created = CreateProcessA(NULL, (LPSTR)(LPCSTR)csCommandLine, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+	SetEnvironmentVariableA(szMarker, NULL);
+	if (!created)
+	{
+		log("Could not start the game again: %d\n", GetLastError());
+		return;
+	}
+
+	InjectSelf(pi.dwProcessId);
+	ResumeThread(pi.hThread);
+
+	// Stay around until the game exits, as whatever started us is probably waiting for this process
+	DWORD dwExitCode = 0;
+	WaitForSingleObject(pi.hProcess, INFINITE);
+	GetExitCodeProcess(pi.hProcess, &dwExitCode);
+	TerminateProcess(GetCurrentProcess(), dwExitCode);
+}
+
 DWORD WINAPI Load(LPVOID lpParam) 
 {
-	config.LoadConfig("version.json");
+	// version.json belongs next to version.dll
+	char szFolder[MAX_PATH];
+	GetModuleFileNameA((HMODULE)lpParam, szFolder, MAX_PATH);
+	if (strrchr(szFolder, '\\'))
+		*strrchr(szFolder, '\\') = 0;
+	config.LoadConfig("version.json", szFolder);
 
 	if (config.GetBool("logging"))
 	{
@@ -1014,7 +1152,7 @@ DWORD WINAPI Load(LPVOID lpParam)
 		CreateConsole();
 		HideConsoleCursor();
 		NString logFile = config.GetValue("logFile");
-		SetLogging(true, logFile.IsEmpty() ? NULL : (LPCSTR)logFile.Replace("ProcessID", NString::Format("%d", GetCurrentProcessId())));
+		SetLogging(true, logFile.IsEmpty() ? NULL : config.GetPath((LPCSTR)logFile.Replace("ProcessID", NString::Format("%d", GetCurrentProcessId()))).c_str());
 		logCreateFile = config.GetBool("logCreateFile");
 		logSCSIPassThrough = config.GetBool("logSCSIPassThrough");
 	}
@@ -1044,6 +1182,10 @@ DWORD WINAPI Load(LPVOID lpParam)
 		logc(FOREGROUND_BLUE, "SafeDisc Version: %d.%02d.%02d\n", SafeDiscVersion, SafeDiscSubVersion, SafeDiscRevision);
 	}
 	
+	RelaunchIfTooLate();
+	WarnIfConfigInvalid();
+	hookEverySecServ = config.GetBool("HookEverySecServ");
+
 	if (config.GetBool("HookOEP") && csExeFile.ToLower().EndsWith(".exe"))
 		HookOEP(GetModuleHandle(NULL));
 
@@ -1113,7 +1255,7 @@ DWORD WINAPI Load(LPVOID lpParam)
 	auto LoadLibrayHook = &LoadLibraryA_Hook;	// For Safedisc 2.9 and above
 	if (SafeDiscVersion == 2 && SafeDiscSubVersion < 90)
 	{ 
-		if (SafeDiscSubVersion == 70 || SafeDiscSubVersion == 80)
+		if (SafeDiscSubVersion == 70 || SafeDiscSubVersion == 80 || (SafeDiscSubVersion == 72 && SafeDiscRevision == 0))
 			LoadLibrayHook = &LoadLibraryA_27and28_Hook;
 		else
 			LoadLibrayHook = &LoadLibraryA_26_Hook;	// Made for 2.6 but works also does lower
@@ -1190,6 +1332,15 @@ DWORD WINAPI Load(LPVOID lpParam)
 	{
 		log("Unable to hook FindFirstFileA\n");
 		return false;
+	}
+
+	if (config.GetBool("HookOpenFile"))
+	{
+		if (MH_CreateHookApi(L"kernel32", "OpenFile", &OpenFile_Hook, reinterpret_cast<LPVOID*>(&OpenFile_Orig)) != MH_OK)
+		{
+			log("Unable to hook OpenFile\n");
+			return false;
+		}
 	}
 
 /*
@@ -1372,8 +1523,8 @@ __declspec(naked) void StealCRCTable26()
 }
 
 DWORD DecryptA5Block(DWORD A5Block_41C3D0, DWORD Block41A31C, DWORD Offset_4198F8, DWORD BaseAddr);
-void Decrypt20Function();
-void Decrypt21Function();
+DWORD Decrypt20Function();
+DWORD Decrypt21Function();
 BYTE* Decrypt23Function();
 BYTE* Decrypt24Function();
 BYTE* Decrypt25Function();
@@ -1483,6 +1634,7 @@ HMODULE WINAPI LoadLibraryA_26_Hook(LPCSTR lpLibFileName)
 		if ((strstr(lpLibFileName, "~de") != NULL || strstr(lpLibFileName, "~ef") != NULL) && EndsInTmp(lpLibFileName) && hInstanceAuthServ == 0)  // AuthServ.dll
 		{
 			hInstanceAuthServ = ret;
+			WarnIfUnsupported();
 
 			PIMAGE_DOS_HEADER pidh = (PIMAGE_DOS_HEADER)ret;
 			PIMAGE_NT_HEADERS pinh = (PIMAGE_NT_HEADERS)((BYTE*)pidh + pidh->e_lfanew);
@@ -1885,6 +2037,7 @@ HMODULE WINAPI LoadLibraryA_27and28_Hook(LPCSTR lpLibFileName)
 				if (SafeDiscVersion == 2 && SafeDiscSubVersion < 90 && SafeDiscSubVersion >= MINIMUM_SAFEDISC_SUBVERSION && PatchCheckFailed == FALSE && Patch2728Installed == FALSE)
 				{
 					// The only other tmp dll that gets loaded is AuthServ.dll
+					WarnIfUnsupported();
 					PIMAGE_DOS_HEADER pidh = (PIMAGE_DOS_HEADER)ret;
 					PIMAGE_NT_HEADERS pinh = (PIMAGE_NT_HEADERS)((BYTE*)pidh + pidh->e_lfanew);
 
@@ -1996,14 +2149,20 @@ HMODULE WINAPI LoadLibraryA_27and28_Hook(LPCSTR lpLibFileName)
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 DWORD OEPAddress = 0;
-void OEPHookFunction()
+void PauseAtOEP()
 {
 	logc(FOREGROUND_BLUE, "At the OEP\n");
 	GetKey(true);
+}
+
+// Naked so that the OEP gets the stack exactly as it was
+void __declspec(naked) OEPHookFunction()
+{
 	__asm 
 	{
-		push [OEPAddress]
-		ret
+		call PauseAtOEP;
+		push [OEPAddress];
+		ret;
 	}
 }
 

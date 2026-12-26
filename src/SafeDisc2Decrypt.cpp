@@ -863,7 +863,10 @@ void DecryptTEAKey(BYTE* Block4105C0, BYTE* Block4105E0)
 	LogKey("DecryptTEAKey - Block4105C0 After", (DWORD)Block4105C0, 0x10);
 }
 
-void Decrypt21Function() // bOOls eYe code
+// The hooked CD check call is followed by "test eax, eax" and 0 means the check failed, so every DecryptXXFunction has to
+// return something non-zero. 2.0 and 2.1 used to be void: EAX was just whatever Sleep() left behind, which is 0 on Wine and
+// made the game silently exit
+DWORD Decrypt21Function() // bOOls eYe code
 {
 	BYTE Block40F42C[0x27] = { 0xFF, 0x35, 0xF8, 0x44, 0x03, 0x00, 0x68, 0x00, 0x10, 0x00, 0x00, 0x68, 0x68, 0xF7, 0x02, 0x00, 
 							   0xE8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4, 0x0C, 0x68, 0x20, 0x45, 0x03, 0x00, 0xE8, 0x60, 0x90,
@@ -924,9 +927,11 @@ void Decrypt21Function() // bOOls eYe code
 	Sleep(10);
 
 	//GetKey(true);
+
+	return 1;
 }
 
-void Decrypt20Function() // bOOls eYe code
+DWORD Decrypt20Function() // bOOls eYe code
 {
 	BYTE Block40F410[0xF] = { 0x68, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x29, 0x95, 0xFF, 0xFF, 0x83, 0xC4, 0x04, 0xC3, 0x90 };
 
@@ -961,4 +966,6 @@ void Decrypt20Function() // bOOls eYe code
 	Sleep(10);
 
 	//GetKey(true);
+
+	return 1;
 }

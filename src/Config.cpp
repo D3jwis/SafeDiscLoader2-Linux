@@ -3,13 +3,12 @@
 #include "Utils.h"
 #include "NString.h"
 
-#define MAX_FIELDS 100
-
 Config::Config()
 {
 	buffer = nullptr;
 	jsonMemory = nullptr;
 	jsonRoot = nullptr;
+	invalid = false;
 }
 
 Config::~Config()
@@ -33,11 +32,19 @@ void Config::freeJSON()
 }
 
 
-bool Config::LoadConfig(const char* szConfigFile)
+bool Config::LoadConfig(const char* szConfigFile, const char* szFolder)
 {
     bool bResult = false;
 
-    FILE* fp = fopen(szConfigFile, "rb");
+    // The game can be started from any directory, so do not rely on the current one
+    folder = "";
+    if (szFolder && GetFileAttributesA(szFolder) != INVALID_FILE_ATTRIBUTES)
+        folder = szFolder;
+
+    FILE* fp = fopen(GetPath(szConfigFile).c_str(), "rb");
+    if (fp == nullptr)
+        fp = fopen(szConfigFile, "rb");
+    invalid = fp != nullptr;
     if (fp)
     {
         freeJSON();
@@ -56,12 +63,20 @@ bool Config::LoadConfig(const char* szConfigFile)
                 {
                     buffer[fileSize] = '\0'; // Ensure null-termination
 
-                    jsonMemory = new json_t[MAX_FIELDS];
+                    // Some editors start the file with a byte order mark, which is not part of the JSON
+                    char* text = buffer;
+                    if (strncmp(text, "\xEF\xBB\xBF", 3) == 0)
+                        text += 3;
 
-                    jsonRoot = json_create(buffer, jsonMemory, MAX_FIELDS);
+                    // Every value takes up at least two characters, so this is always enough
+                    unsigned int maxFields = fileSize / 2 + 8;
+                    jsonMemory = new json_t[maxFields];
+
+                    jsonRoot = json_create(text, jsonMemory, maxFields);
                     if (jsonRoot)
                     {
 						fileMappings = GetFileMappings();
+                        invalid = false;
                         bResult = true; // Successfully parsed JSON
                     }
                 }
@@ -76,6 +91,34 @@ bool Config::LoadConfig(const char* szConfigFile)
     }
 
     return bResult;
+}
+
+std::string Config::GetPath(const char* szName)
+{
+    bool relative = szName[0] != '\\' && szName[0] != '/' && !(szName[0] && szName[1] == ':');
+    if (relative && !folder.empty())
+        return folder + "\\" + szName;
+    return szName;
+}
+
+// Targets like .\Data\File.dat are files of the game. Find them even if the current directory is a different one
+std::string Config::GetTarget(const std::string& target)
+{
+    if (target.empty() || target[0] != '.')
+        return target;
+
+    // The current directory always has a . in it, so for a search like .\Data\*.dat or a directory use the folder of the config
+    size_t end = target.find_last_of("\\/") + 1;
+    if (end == target.length() || target.find_first_of("*?") != std::string::npos)
+    {
+        std::string directory = GetPath(target.substr(0, end).c_str());
+        return GetFileAttributesA(directory.c_str()) != INVALID_FILE_ATTRIBUTES ? GetPath(target.c_str()) : target;
+    }
+
+    std::string path = GetPath(target.c_str());
+    if (GetFileAttributesA(target.c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+        return path;
+    return target;
 }
 
 const char* Config::GetValue(const char* szPropertyName)
@@ -118,16 +161,18 @@ std::string Config::GetFileMapping(const char* szSourceFile)
                 {
                     csTarget = csTarget.Replace("*", "");
                     csFile = csFile.Replace(csSource, csTarget);
-                    logc(FOREGROUND_BLUE, "File Mapping match %s: %s -> %s\n", std::get<0>(mapping), szSourceFile, (LPCSTR)csFile);
-					return (LPCSTR)csFile;
+                    std::string target = GetTarget((LPCSTR)csFile);
+                    logc(FOREGROUND_BLUE, "File Mapping match %s: %s -> %s\n", std::get<0>(mapping), szSourceFile, target.c_str());
+					return target;
                 }
             }
             else
             {
                 if (_stricmp(source, szSourceFile) == 0)
                 {
-			        logc(FOREGROUND_BLUE, "File Mapping match %s: %s -> %s\n", std::get<0>(mapping), szSourceFile, std::get<1>(mapping));
-                    return std::get<1>(mapping);
+                    std::string target = GetTarget(std::get<1>(mapping));
+			        logc(FOREGROUND_BLUE, "File Mapping match %s: %s -> %s\n", std::get<0>(mapping), szSourceFile, target.c_str());
+                    return target;
                 }
             }
         }

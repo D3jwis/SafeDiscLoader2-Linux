@@ -8,6 +8,11 @@ FILE* log_file = NULL;
 bool loggingEnabled = false;
 CRITICAL_SECTION log_critical_section;
 
+// The thread that is currently writing to the log. Writing to the console can call back into functions we hook and log from
+// (on Wine every console write goes through NtDeviceIoControlFile), so anything logged from inside a log call is dropped.
+// Otherwise it recurses until the stack overflows
+volatile DWORD log_thread_id = 0;
+
 void SetLogging(bool enable, const char* logFileName)
 {
 	InitializeCriticalSection(&log_critical_section);
@@ -23,7 +28,10 @@ void logc(WORD col, const char* fmt, ...)
 {
 	if (!loggingEnabled || fmt == NULL)
 		return;
+	if (log_thread_id == GetCurrentThreadId())
+		return;
 	EnterCriticalSection(&log_critical_section);
+	log_thread_id = GetCurrentThreadId();
 	va_list va;
 	if (log_file)
 	{
@@ -125,6 +133,7 @@ void logc(WORD col, const char* fmt, ...)
 		CloseHandle(hConsole);
 	}
 	*/
+	log_thread_id = 0;
 	LeaveCriticalSection(&log_critical_section);
 }
 
@@ -132,7 +141,10 @@ void log(const char* fmt, ...)
 {
 	if (!loggingEnabled || fmt == NULL)
 		return;
+	if (log_thread_id == GetCurrentThreadId())
+		return;
 	EnterCriticalSection(&log_critical_section);
+	log_thread_id = GetCurrentThreadId();
 	va_list va;
 	if (log_file)
 	{
@@ -147,6 +159,7 @@ void log(const char* fmt, ...)
 		vfprintf(stdout, fmt, va);
 		va_end(va);
 	}
+	log_thread_id = 0;
 	LeaveCriticalSection(&log_critical_section);
 }
 
