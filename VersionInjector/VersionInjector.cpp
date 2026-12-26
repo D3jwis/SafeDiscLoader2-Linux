@@ -1,7 +1,8 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <Windows.h>
 #include <conio.h>
-#include <iostream>
+#include <stdio.h>
+#include <string.h>
 #include "../src/Config.h"
 #include "../src/Utils.h"
 
